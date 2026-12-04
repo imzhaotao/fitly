@@ -1,11 +1,13 @@
 'use client';
 
 import { localRects, type FurnitureItem } from '@fitly/layout-engine';
-import { Edges } from '@react-three/drei';
+import { Edges, RoundedBox } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
-import { useRef, type ReactNode } from 'react';
+import { memo, useMemo, useRef, type ReactNode } from 'react';
 import type * as THREE from 'three';
 import { CATALOG_BY_TYPE } from '@/plan/catalog';
+import { sofaParts, type SofaPart } from './sofaGeometry';
+import { contactShadowTexture, fabricTexture, repeated } from './textures';
 
 const M = 1 / 1000;
 
@@ -44,11 +46,19 @@ function Part({ x = 0, y = 0, z = 0, w, d, h, color, rough = 0.75, metal = 0, gh
   );
 }
 
-function Cyl({ x = 0, y = 0, z = 0, r, r2, h, color, ghost, rough = 0.6 }: { x?: number; y?: number; z?: number; r: number; r2?: number; h: number; color: string; ghost?: boolean; rough?: number }) {
+function Cyl({ x = 0, y = 0, z = 0, r, r2, h, color, ghost, rough = 0.6, emissive }: { x?: number; y?: number; z?: number; r: number; r2?: number; h: number; color: string; ghost?: boolean; rough?: number; emissive?: string }) {
   return (
-    <mesh position={[x * M, (z + h / 2) * M, y * M]} castShadow={!ghost}>
+    <mesh position={[x * M, (z + h / 2) * M, y * M]} castShadow={!ghost && !emissive}>
       <cylinderGeometry args={[(r2 ?? r) * M, r * M, h * M, 24]} />
-      <meshStandardMaterial color={color} roughness={rough} transparent={ghost} opacity={ghost ? 0.28 : 1} depthWrite={!ghost} />
+      <meshStandardMaterial
+        color={color}
+        roughness={rough}
+        transparent={ghost}
+        opacity={ghost ? 0.28 : 1}
+        depthWrite={!ghost}
+        emissive={emissive ?? '#000000'}
+        emissiveIntensity={emissive && !ghost ? 0.55 : 0}
+      />
     </mesh>
   );
 }
@@ -87,49 +97,81 @@ function Cabinet({ item, color, ghost, top }: { item: FurnitureItem; color: stri
   );
 }
 
+/** 布沙发部件颜色：同一块布料的轻微深浅变化，让坐垫、靠垫与框架分得清 */
+const SOFA_TONE: Record<SofaPart['kind'], number> = { leg: 0, base: -14, arm: -6, backFrame: -10, backCushion: 4, seat: 8, chaise: 8 };
+
+/** 精修布沙发：圆角部件 + 布纹贴图 + 木腿，外轮廓与 Plan 的 w/d/h 一致（见 sofaGeometry） */
+const FabricSofa = memo(function FabricSofa({ item, color, ghost }: { item: FurnitureItem; color: string; ghost?: boolean }) {
+  const parts = useMemo(
+    () => sofaParts(item),
+    [item.w, item.d, item.h, item.variant, item.chaiseW, item.chaiseD], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const fabric = useMemo(() => repeated(fabricTexture(), 3, 3), []);
+  return (
+    <>
+      {parts.map((p, i) => {
+        const pos: [number, number, number] = [p.x * M, (p.z + p.h / 2) * M, p.y * M];
+        if (p.kind === 'leg') {
+          return (
+            <mesh key={i} position={pos} castShadow={!ghost}>
+              <cylinderGeometry args={[(p.w / 2) * M, (p.w / 2.8) * M, p.h * M, 12]} />
+              <meshStandardMaterial color="#6b4a30" roughness={0.5} transparent={ghost} opacity={ghost ? 0.28 : 1} depthWrite={!ghost} />
+            </mesh>
+          );
+        }
+        return (
+          <RoundedBox key={i} args={[p.w * M, p.h * M, p.d * M]} radius={p.r * M} smoothness={3} position={pos} castShadow={!ghost} receiveShadow={!ghost}>
+            <meshStandardMaterial
+              color={shade(color, SOFA_TONE[p.kind])}
+              map={ghost ? null : fabric}
+              roughness={0.92}
+              transparent={ghost}
+              opacity={ghost ? 0.28 : 1}
+              depthWrite={!ghost}
+            />
+          </RoundedBox>
+        );
+      })}
+    </>
+  );
+});
+
+function Rug({ item, color, ghost }: { item: FurnitureItem; color: string; ghost?: boolean }) {
+  const map = useMemo(() => repeated(fabricTexture(), item.w / 300, item.d / 300), [item.w, item.d]);
+  const h = Math.max(item.h, 8);
+  return (
+    <mesh position={[0, (h / 2) * M, 0]} receiveShadow={!ghost}>
+      <boxGeometry args={[item.w * M, h * M, item.d * M]} />
+      <meshStandardMaterial color={color} map={ghost ? null : map} roughness={1} transparent={ghost} opacity={ghost ? 0.28 : 1} depthWrite={!ghost} />
+    </mesh>
+  );
+}
+
+/** 落地家具脚下的柔和接触阴影（一张共享贴图，开销极低），替代整屏 ContactShadows */
+function ContactBlob({ item }: { item: FurnitureItem }) {
+  const tex = contactShadowTexture();
+  if ((item.z ?? 0) > 0 || item.h <= 30) return null;
+  const strength = Math.min(0.55, 0.25 + item.h / 3000);
+  return (
+    <>
+      {localRects(item).map((r, i) => (
+        <mesh key={i} position={[((r.x0 + r.x1) / 2) * M, 0.012, ((r.y0 + r.y1) / 2) * M]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={-1}>
+          <planeGeometry args={[(r.x1 - r.x0 + 260) * M, (r.y1 - r.y0 + 260) * M]} />
+          <meshBasicMaterial map={tex} transparent opacity={strength} depthWrite={false} toneMapped={false} />
+        </mesh>
+      ))}
+    </>
+  );
+}
+
 function Model({ item, ghost }: { item: FurnitureItem; ghost?: boolean }) {
   const cat = CATALOG_BY_TYPE[item.type];
   const color = item.materialPreset ?? cat?.colors[0] ?? '#cccccc';
   const { w, d, h } = item;
   const g = ghost;
   switch (item.type) {
-    case 'sofa': {
-      const arm = 150;
-      const back = 200;
-      const seatH = 430;
-      const chaise = localRects(item)[1];
-      return (
-        <>
-          <Part w={w} d={d} h={seatH - 120} z={100} color={color} ghost={g} />
-          <Legs w={w} d={d} h={100} color="#3a2f28" size={35} ghost={g} />
-          <Part y={-d / 2 + back / 2} w={w} d={back} h={h - 100} z={100} color={shade(color, -12)} ghost={g} />
-          <Part x={-w / 2 + arm / 2} w={arm} d={d} h={620 - 100} z={100} color={shade(color, -8)} ghost={g} />
-          <Part x={w / 2 - arm / 2} w={arm} d={d} h={620 - 100} z={100} color={shade(color, -8)} ghost={g} />
-          {[0, 1, 2].map((i) => {
-            const inner = w - arm * 2;
-            const cw = inner / 3 - 10;
-            return (
-              <Part key={i} x={-inner / 2 + inner / 6 + (i * inner) / 3} y={back / 2} w={cw} d={d - back - 20} z={seatH - 120 + 100} h={120} color={shade(color, 10)} rough={0.95} ghost={g} />
-            );
-          })}
-          {chaise && (
-            <>
-              <Part
-                x={(chaise.x0 + chaise.x1) / 2}
-                y={(chaise.y0 + chaise.y1) / 2}
-                w={chaise.x1 - chaise.x0}
-                d={chaise.y1 - chaise.y0}
-                z={100}
-                h={seatH - 100}
-                color={shade(color, 6)}
-                rough={0.95}
-                ghost={g}
-              />
-            </>
-          )}
-        </>
-      );
-    }
+    case 'sofa':
+      return <FabricSofa item={item} color={color} ghost={g} />;
     case 'teaTable':
     case 'diningTable':
       return (
@@ -164,13 +206,13 @@ function Model({ item, ghost }: { item: FurnitureItem; ghost?: boolean }) {
         </>
       );
     case 'rug':
-      return <Part w={w} d={d} h={Math.max(h, 8)} color={color} rough={1} ghost={g} />;
+      return <Rug item={item} color={color} ghost={g} />;
     case 'lamp':
       return (
         <>
           <Cyl r={160} h={30} color="#3b3b3b" ghost={g} />
           <Cyl r={12} h={h - 330} z={30} color="#3b3b3b" ghost={g} />
-          <Cyl r={200} r2={130} h={300} z={h - 300} color={color} ghost={g} rough={0.9} />
+          <Cyl r={200} r2={130} h={300} z={h - 300} color={color} ghost={g} rough={0.9} emissive="#ffd9a0" />
         </>
       );
     case 'curtain':
@@ -308,9 +350,11 @@ function SelectionBox({ item, color = '#2f6fed' }: { item: FurnitureItem; color?
 /** 避坑高亮：红色脉冲包围盒 */
 export function AlertGlow({ item }: { item: FurnitureItem }) {
   const mats = useRef<THREE.MeshBasicMaterial[]>([]);
-  useFrame(({ clock }) => {
+  // 按需渲染模式下，只有出现提醒时才持续请求下一帧
+  useFrame(({ clock, invalidate }) => {
     const o = 0.12 + 0.12 * (Math.sin(clock.elapsedTime * 5) + 1) / 2;
     mats.current.forEach((m) => m && (m.opacity = o));
+    invalidate();
   });
   const top = (item.z ?? 0) + item.h;
   return (
@@ -333,19 +377,20 @@ export interface FurnitureProps {
   ghost?: boolean;
   /** 拖动中：浮起 4cm，表示“拿起来了” */
   lifted?: boolean;
-  onPointerDown?: (e: import('@react-three/fiber').ThreeEvent<PointerEvent>) => void;
+  onDown?: (item: FurnitureItem, e: import('@react-three/fiber').ThreeEvent<PointerEvent>) => void;
 }
 
-export function Furniture({ item, selected, alert, ghost, lifted, onPointerDown }: FurnitureProps) {
+export const Furniture = memo(function Furniture({ item, selected, alert, ghost, lifted, onDown }: FurnitureProps) {
   return (
     <group
       position={[item.x * M, lifted && item.h > 30 ? 0.04 : 0, item.y * M]}
       rotation={[0, (-item.rotation * Math.PI) / 180, 0]}
-      onPointerDown={onPointerDown}
+      onPointerDown={onDown ? (e) => onDown(item, e) : undefined}
     >
+      {!ghost && <ContactBlob item={item} />}
       <Model item={item} ghost={ghost} />
       {selected && <SelectionBox item={item} />}
       {alert && <AlertGlow item={item} />}
     </group>
   );
-}
+});

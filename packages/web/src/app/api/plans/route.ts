@@ -28,7 +28,7 @@ export async function POST(req: Request) {
   await db().from('plans').update({ data: plan }).eq('id', data.id);
   await db()
     .from('snapshots')
-    .insert({ plan_id: data.id, label: body.plan ? '描图原样' : '模板原样', auto: true, data: plan, audit: auditSummary(auditOf(plan)) });
+    .insert({ plan_id: data.id, label: templateId === 'showroom' ? '示例客厅' : body.plan ? '描图原样' : '模板原样', auto: true, data: plan, audit: auditSummary(auditOf(plan)) });
   await db().from('events').insert({ workspace_id: ws, name: 'plan_created', props: { templateId } });
   return NextResponse.json({ id: data.id });
 }

@@ -8,7 +8,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { track } from '@/lib/track';
 import { SeverityDot } from '@/pitfall/PitfallCard';
 import type { ViewMode } from '@/scene/Scene';
-import { cn, Seg, SegButton, Tag } from '@/ui';
+import { cn, Seg, SegButton, Tag, useIsDesk } from '@/ui';
 import { TopBar } from '@/ui/TopBar';
 import { diffFurniture, shapeText } from './diff';
 
@@ -18,6 +18,10 @@ interface Version { id: string; label: string; plan: Plan }
 
 export default function Compare({ planId, a, b }: { planId: string; a: Version; b: Version }) {
   const [mode, setMode] = useState<'split' | 'overlay'>('split');
+  // 手机上不开两个 3D 画布：“分屏”改为同一画布、同一机位的 A/B 切换
+  const isDesk = useIsDesk();
+  const split = mode === 'split' && isDesk;
+  const [side, setSide] = useState<'a' | 'b'>('b');
   const [view, setView] = useState<ViewMode>('top');
   const auditA = useMemo(() => auditPlan(PITFALLS, a.plan, (s) => createQuery(a.plan, s)), [a.plan]);
   const auditB = useMemo(() => auditPlan(PITFALLS, b.plan, (s) => createQuery(b.plan, s)), [b.plan]);
@@ -50,7 +54,7 @@ export default function Compare({ planId, a, b }: { planId: string; a: Version; 
         <div className="ml-auto flex items-center gap-1.5">
           <Seg>
             <SegButton on={mode === 'split'} onClick={() => setMode('split')}>
-              分屏
+              {isDesk ? '分屏' : 'A/B'}
             </SegButton>
             <SegButton on={mode === 'overlay'} onClick={() => setMode('overlay')}>
               叠加
@@ -70,11 +74,11 @@ export default function Compare({ planId, a, b }: { planId: string; a: Version; 
       <div
         className={cn(
           'grid gap-px bg-line',
-          mode === 'split' ? 'h-[80dvh] grid-rows-2 desk:h-[58dvh] desk:grid-cols-2 desk:grid-rows-1' : 'h-[60dvh] desk:h-[58dvh]',
+          split ? 'h-[58dvh] grid-cols-2' : 'h-[60dvh] desk:h-[58dvh]',
           'min-h-80',
         )}
       >
-        {mode === 'split' ? (
+        {split ? (
           <>
             <div className="relative min-h-0 overflow-hidden bg-bg">
               <div className={paneLabel}>
@@ -93,6 +97,24 @@ export default function Compare({ planId, a, b }: { planId: string; a: Version; 
               </div>
             </div>
           </>
+        ) : mode === 'split' ? (
+          // 手机 A/B：同一个画布只换方案数据，相机不重置，两版在同一机位下对比
+          <div className="relative min-h-0 overflow-hidden bg-bg">
+            <div className="absolute inset-x-2 top-2 z-[2] flex items-center gap-2">
+              <Seg>
+                <SegButton on={side === 'a'} onClick={() => setSide('a')}>
+                  A · {auditA.totalCount} 处
+                </SegButton>
+                <SegButton on={side === 'b'} onClick={() => setSide('b')}>
+                  B · {auditB.totalCount} 处
+                </SegButton>
+              </Seg>
+              <span className="min-w-0 truncate rounded-full bg-white/95 px-2.5 py-[3px] text-xs font-semibold">{side === 'a' ? a.label : b.label}</span>
+            </div>
+            <div className="absolute inset-0">
+              <Scene plan={side === 'a' ? a.plan : b.plan} view={view} readOnly />
+            </div>
+          </div>
         ) : (
           <div className="relative min-h-0 overflow-hidden bg-bg">
             <div className={paneLabel}>

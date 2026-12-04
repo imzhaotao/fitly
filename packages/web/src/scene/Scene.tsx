@@ -1,9 +1,9 @@
 'use client';
 
 import { anchorNormal, pointInPolygon, resolveAnchorPoint, resolveMove, toPolygons, wallDir, wallLength, type Anchor, type FurnitureItem, type Plan, type Point, type RoomZone } from '@fitly/layout-engine';
-import { ContactShadows, Html, Line, OrbitControls, OrthographicCamera, PerspectiveCamera } from '@react-three/drei';
+import { Environment, Html, Lightformer, Line, OrbitControls, OrthographicCamera, PerspectiveCamera } from '@react-three/drei';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Furniture } from './Furniture';
 import { RoomShell } from './Room';
@@ -38,6 +38,8 @@ export interface SceneProps {
   onDrag?: (phase: 'start' | 'move' | 'end' | 'cancel', id: string, pos?: { x: number; y: number }) => void;
   /** 墙上点位沿墙拖动 */
   onAnchorDrag?: (phase: 'start' | 'move' | 'end' | 'cancel', id: string, patch?: Partial<Anchor>) => void;
+  /** 展示机位（3D 视角）：方位角 0° = 从南往北看、90° = 从东往西看；仰角越小越接近平视 */
+  showcase?: { azimuthDeg: number; elevationDeg: number; distance?: number; targetMm?: Point };
 }
 
 function bounds(poly: Point[]) {
@@ -83,7 +85,19 @@ export function snapPosition(plan: Plan, item: FurnitureItem, x: number, y: numb
   return { x: Math.round(nx), y: Math.round(ny) };
 }
 
-function Cameras({ plan, view, focusRoomId, resetKey = 0 }: { plan: Plan; view: ViewMode; focusRoomId?: string; resetKey?: number }) {
+function Cameras({
+  plan,
+  view,
+  focusRoomId,
+  resetKey = 0,
+  showcase,
+}: {
+  plan: Plan;
+  view: ViewMode;
+  focusRoomId?: string;
+  resetKey?: number;
+  showcase?: SceneProps['showcase'];
+}) {
   const size = useThree((s) => s.size);
   const b = planBounds(plan, focusRoomId);
   const cx = ((b.x0 + b.x1) / 2) * M;
@@ -138,14 +152,29 @@ function Cameras({ plan, view, focusRoomId, resetKey = 0 }: { plan: Plan; view: 
   const fov = 42;
   const t = Math.tan(((fov / 2) * Math.PI) / 180);
   const fit = Math.max(w / 2 / (t * aspect), d / 2 / t);
-  const dist = fit * 1.3 + 0.6;
-  const dir = new THREE.Vector3(-0.12, 1.05, 0.5).normalize();
+  let dir = new THREE.Vector3(-0.12, 1.05, 0.5).normalize();
+  let dist = fit * 1.3 + 0.6;
+  let ty = 0;
+  let tx = cx;
+  let tz = cz;
+  if (showcase) {
+    // 展示机位：更低、斜对房间，看得到家具立面与窗光
+    const az = (showcase.azimuthDeg * Math.PI) / 180;
+    const el = (showcase.elevationDeg * Math.PI) / 180;
+    dir = new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az));
+    dist = fit * (showcase.distance ?? 1.12) + 0.8;
+    ty = 0.5;
+    if (showcase.targetMm && !focusRoomId) {
+      tx = showcase.targetMm.x * M;
+      tz = showcase.targetMm.y * M;
+    }
+  }
   return (
     <>
       <PerspectiveCamera
         key={key}
         makeDefault
-        position={[cx + dir.x * dist, dir.y * dist, cz + dir.z * dist]}
+        position={[tx + dir.x * dist, ty + dir.y * dist, tz + dir.z * dist]}
         fov={fov}
         near={0.1}
         far={120}
@@ -154,7 +183,7 @@ function Cameras({ plan, view, focusRoomId, resetKey = 0 }: { plan: Plan; view: 
       <OrbitControls
         key={`c-${key}`}
         makeDefault
-        target={[cx, 0, cz]}
+        target={[tx, ty, tz]}
         enableDamping
         dampingFactor={0.1}
         rotateSpeed={0.8}
@@ -174,14 +203,18 @@ function FocusController({ goal }: { goal: { p: THREE.Vector3; n: number } | nul
     controls: { target: THREE.Vector3; update: () => void } | null;
   };
   const anim = useRef<{ from: THREE.Vector3; to: THREE.Vector3; t: number } | null>(null);
+  const invalidate = useThree((s) => s.invalidate);
   useEffect(() => {
     if (!goal || !controls) return;
     anim.current = { from: controls.target.clone(), to: goal.p.clone(), t: 0 };
-  }, [goal, controls]);
+    invalidate();
+  }, [goal, controls, invalidate]);
   useFrame((_, dt) => {
     const a = anim.current;
     if (!a || !controls) return;
-    a.t = Math.min(1, a.t + dt / 0.35);
+    invalidate();
+    // 按需渲染时两帧间隔可能很长，限制步长避免动画直接跳到终点
+    a.t = Math.min(1, a.t + Math.min(dt, 1 / 30) / 0.35);
     const k = 1 - Math.pow(1 - a.t, 3);
     const next = a.from.clone().lerp(a.to, k);
     const delta = next.sub(controls.target);
@@ -536,6 +569,82 @@ function WitnessLine({ witness, label }: { witness: [Point, Point]; label?: stri
   );
 }
 
+/** 找出最大的窗：阳光从它外侧斜射进来；没有窗时用默认方向 */
+function sunFrom(plan: Plan) {
+  const b = planBounds(plan);
+  const center = { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 };
+  const win = plan.openings.filter((o) => o.kind === 'window').sort((a, c) => c.width - a.width)[0];
+  const w = win && plan.walls.find((x) => x.id === win.wallId);
+  let out = { x: -0.35, y: 0.6 };
+  if (win && w) {
+    const d = wallDir(w);
+    const mid = { x: w.a.x + d.x * (win.offset + win.width / 2), y: w.a.y + d.y * (win.offset + win.width / 2) };
+    let n = { x: -d.y, y: d.x };
+    if ((mid.x - center.x) * n.x + (mid.y - center.y) * n.y < 0) n = { x: -n.x, y: -n.y };
+    // 略偏 35°，阴影斜着落下更有立体感（光斑落向房间左侧，正好照到靠墙的沙发区）
+    const k = (-35 * Math.PI) / 180;
+    out = { x: n.x * Math.cos(k) - n.y * Math.sin(k), y: n.x * Math.sin(k) + n.y * Math.cos(k) };
+  }
+  const len = Math.hypot(out.x, out.y) || 1;
+  return { center, out: { x: out.x / len, y: out.y / len }, extent: Math.max(b.x1 - b.x0, b.y1 - b.y0) * M };
+}
+
+/**
+ * 光照：一盏“窗外阳光”产生方向性阴影（全场唯一的阴影贴图），
+ * 程序化环境光（Lightformer，只在加载时渲染一次）提供柔和的漫反射与高光，不依赖外部 HDR 文件。
+ */
+function Lighting({ plan }: { plan: Plan }) {
+  const sun = useMemo(() => sunFrom(plan), [plan.walls, plan.openings, plan.rooms]); // eslint-disable-line react-hooks/exhaustive-deps
+  const light = useRef<THREE.DirectionalLight>(null);
+  const invalidate = useThree((s) => s.invalidate);
+  // 手机用 1024 阴影贴图，电脑 2048
+  const [mapSize] = useState(() => (typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 700 ? 1024 : 2048));
+  const el = (32 * Math.PI) / 180;
+  const dist = 12;
+  const cx = sun.center.x * M;
+  const cz = sun.center.y * M;
+  const pos: [number, number, number] = [cx + sun.out.x * Math.cos(el) * dist, Math.sin(el) * dist, cz + sun.out.y * Math.cos(el) * dist];
+  const half = sun.extent / 2 + 1.5;
+  useEffect(() => {
+    const l = light.current;
+    if (!l) return;
+    l.target.position.set(cx, 0, cz);
+    l.target.updateMatrixWorld();
+    l.shadow.camera.updateProjectionMatrix();
+    l.shadow.needsUpdate = true;
+    invalidate();
+  }, [cx, cz, invalidate]);
+  return (
+    <>
+      <hemisphereLight args={['#fff8ee', '#b8a58e', 0.5]} />
+      <directionalLight
+        ref={light}
+        position={pos}
+        color="#fff0dc"
+        intensity={4.6}
+        castShadow
+        shadow-mapSize={[mapSize, mapSize]}
+        shadow-camera-left={-half}
+        shadow-camera-right={half}
+        shadow-camera-top={half}
+        shadow-camera-bottom={-half}
+        shadow-camera-near={1}
+        shadow-camera-far={30}
+        shadow-bias={-0.0003}
+        shadow-normalBias={0.02}
+      />
+      <Environment resolution={64} frames={1} environmentIntensity={0.65}>
+        {/* 天花板的大面积柔光 */}
+        <Lightformer form="rect" intensity={1.2} color="#fffaf2" position={[0, 6, 0]} rotation-x={Math.PI / 2} scale={[12, 12, 1]} />
+        {/* 窗的方向：暖色高亮，给家具和地板一点光泽 */}
+        <Lightformer form="rect" intensity={3} color="#ffe7c4" position={[sun.out.x * 6, 2, sun.out.y * 6]} scale={[5, 2.5, 1]} target={[0, 1, 0]} />
+        {/* 反方向的冷色补光 */}
+        <Lightformer form="rect" intensity={0.6} color="#dfe8f2" position={[-sun.out.x * 6, 2, -sun.out.y * 6]} scale={[6, 3, 1]} target={[0, 1, 0]} />
+      </Environment>
+    </>
+  );
+}
+
 function World(props: SceneProps) {
   const { plan, view, selection, highlight, ghost, readOnly, onSelect, onDrag, onAnchorDrag, showMeasures = true } = props;
   const startDrag = useDrag(plan, view, onDrag, onAnchorDrag);
@@ -560,7 +669,7 @@ function World(props: SceneProps) {
   };
   useEffect(() => setFocusGoal(null), [view, props.focusRoomId, props.resetKey]);
 
-  const onItemDown = (item: FurnitureItem) => (e: ThreeEvent<PointerEvent>) => {
+  const onItemDownImpl = (item: FurnitureItem, e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
     if (isDoubleTap(e)) {
       focusAt(new THREE.Vector3(item.x * M, 0, item.y * M));
@@ -573,24 +682,16 @@ function World(props: SceneProps) {
     if (already || e.nativeEvent.pointerType === 'mouse') startDrag({ kind: 'item', item }, e);
     else startDrag({ kind: 'item', item }, e, { longPress: true });
   };
+  // 家具组件做了 memo：给它一个稳定的回调，拖动一件家具时其余家具不重渲染
+  const downRef = useRef(onItemDownImpl);
+  downRef.current = onItemDownImpl;
+  const onItemDown = useCallback((item: FurnitureItem, e: ThreeEvent<PointerEvent>) => downRef.current(item, e), []);
 
   return (
     <>
-      <color attach="background" args={['#f4f1ec']} />
-      <hemisphereLight args={['#fffaf2', '#b7aa98', 0.9]} />
-      <directionalLight
-        position={[((b.x0 + b.x1) / 2) * M - 3, 12, ((b.y0 + b.y1) / 2) * M + 4]}
-        intensity={1.3}
-        castShadow
-        shadow-mapSize={[2048, 2048]}
-        shadow-camera-left={-8}
-        shadow-camera-right={8}
-        shadow-camera-top={8}
-        shadow-camera-bottom={-8}
-        shadow-bias={-0.0004}
-      />
-      <ambientLight intensity={0.25} />
-      <Cameras plan={plan} view={view} focusRoomId={props.focusRoomId} resetKey={props.resetKey} />
+      <color attach="background" args={['#efe9df']} />
+      <Lighting plan={plan} />
+      <Cameras plan={plan} view={view} focusRoomId={props.focusRoomId} resetKey={props.resetKey} showcase={props.showcase} />
       <FocusController goal={focusGoal} />
       <TwistController view={view} />
 
@@ -603,10 +704,9 @@ function World(props: SceneProps) {
           if (isDoubleTap(e)) focusAt(e.point);
           else if (!readOnly) onSelect?.(null);
         }}
-        receiveShadow
       >
         <planeGeometry args={[60, 60]} />
-        <meshStandardMaterial color="#e9e4dc" roughness={1} />
+        <meshStandardMaterial color="#ebe5dc" roughness={1} />
       </mesh>
 
       <RoomShell
@@ -635,8 +735,8 @@ function World(props: SceneProps) {
           item={f}
           selected={selection?.kind === 'item' && selection.id === f.id}
           lifted={!!props.dragging && selection?.kind === 'item' && selection.id === f.id}
-          alert={highlight?.itemIds.has(f.id) || alertIds.has(f.id)}
-          onPointerDown={onItemDown(f)}
+          alert={!!highlight?.itemIds.has(f.id) || alertIds.has(f.id)}
+          onDown={onItemDown}
         />
       ))}
       {ghost?.furniture.map((f) => <Furniture key={`g-${f.id}`} item={f} ghost />)}
@@ -644,7 +744,6 @@ function World(props: SceneProps) {
       {selectedItem && showMeasures && !readOnly && <Measures plan={plan} item={selectedItem} />}
       {highlight?.witness && <WitnessLine witness={highlight.witness} label={highlight.label} />}
 
-      <ContactShadows position={[((b.x0 + b.x1) / 2) * M, 0.002, ((b.y0 + b.y1) / 2) * M]} scale={14} blur={2.2} opacity={0.35} far={2.5} resolution={512} />
     </>
   );
 }
@@ -653,7 +752,18 @@ export default function Scene(props: SceneProps) {
   return (
     // 屏蔽长按菜单 / 右键菜单，避免拖动时误触
     <div className="no-callout size-full" onContextMenu={(e) => e.preventDefault()}>
-      <Canvas shadows dpr={[1, 2]} gl={{ antialias: true, preserveDrawingBuffer: false }} style={{ touchAction: 'none' }}>
+      {/* 按需渲染：只有相机移动、拖动、数据变化或提醒闪烁时才重绘，静止时不耗电 */}
+      <Canvas
+        shadows
+        frameloop="demand"
+        dpr={[1, 1.75]}
+        gl={{ antialias: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' }}
+        onCreated={({ gl }) => {
+          gl.toneMapping = THREE.ACESFilmicToneMapping;
+          gl.toneMappingExposure = 1.1;
+        }}
+        style={{ touchAction: 'none' }}
+      >
         <World {...props} />
       </Canvas>
     </div>

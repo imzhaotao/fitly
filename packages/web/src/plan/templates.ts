@@ -1,5 +1,6 @@
 import { applyShape, DEFAULT_SHAPE, type Anchor, type FurnitureItem, type Plan } from '@fitly/layout-engine';
 import { buildHomeA } from './homeA';
+import { createShowroomPlan, SHOWROOM_ID } from './showroom';
 
 export interface TemplateInfo {
   id: string;
@@ -28,6 +29,13 @@ export const TEMPLATES: TemplateInfo[] = [
     name: '两室一厅 · 双阳台',
     summary: '按屋主上传的户型图录入：客餐厅、主卧、次卧、卫生间、厨房、两个阳台。',
     tags: ['自家户型'],
+    hidden: true,
+  },
+  {
+    id: SHOWROOM_ID,
+    name: '示例客厅 · 暖橡木',
+    summary: '4.2 × 5.6 m 单间客厅，2.4 米布沙发、茶几、电视柜，南向大窗。',
+    tags: ['示例'],
     hidden: true,
   },
 ];
@@ -85,6 +93,7 @@ function dining(tableW: number): FurnitureItem[] {
 
 export function createTemplatePlan(templateId: string): Plan {
   if (templateId === 'home-a') return { id: uid('plan'), ...buildHomeA() };
+  if (templateId === SHOWROOM_ID) return { ...createShowroomPlan(), id: uid('plan') };
   const t = TEMPLATES.find((x) => x.id === templateId && !x.hidden) ?? TEMPLATES[0];
   const base: Plan = {
     id: uid('plan'),
